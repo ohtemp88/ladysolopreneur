@@ -54,7 +54,7 @@
   <!-- Step 2: video -->
   <section id="watch" class="hidden">
     <h1>Welcome, <em id="who"></em></h1>
-    <p class="sub">Take your time. You can pause and come back with the same code until the meeting.</p>
+    <p class="sub">Take your time. You can pause and come back any time before the meeting by signing in again.</p>
     <div class="player"><div id="yt"></div></div>
     <div class="msg" id="msg2" role="status"></div>
     <p class="note">Please do not share your code or the video.</p>
@@ -74,7 +74,9 @@ const API = 'https://script.google.com/macros/s/AKfycbxjcJgD9JZU9pkNOw8E5XISKoI8
 const $ = id => document.getElementById(id);
 const visit = Math.random().toString(36).slice(2, 10);
 const ua = navigator.userAgent;
-let token = sessionStorage.getItem('screeningToken');
+let token = null;            // kept in memory only: leaving or reloading the page signs you out
+const IDLE_MIN = 15;          // signed out after this many minutes with no playback and no clicks or keys
+let lastActive = Date.now();
 let timer, watched = 0, lastTick = 0, playing = false, lastSent = 0;
 
 async function call(body) {
@@ -88,8 +90,7 @@ function show(id) {
 }
 
 function selfDestruct() {
-  try { if (video) { video.pause(); video.removeAttribute('src'); video.load(); } } catch (e) {}
-  sessionStorage.removeItem('screeningToken');
+  stopVideo();
   clearInterval(timer);
   show('gone');
 }
@@ -113,9 +114,8 @@ $('form').addEventListener('submit', async e => {
       return;
     }
     token = r.token;
-    sessionStorage.setItem('screeningToken', token);
-    sessionStorage.setItem('screeningVideo', r.videoUrl);
-    sessionStorage.setItem('screeningName', r.name);
+    lastActive = Date.now();
+    $('code').value = '';
     setWording(r.wording);
     startWatching(r.name, r.videoUrl);
   } catch (err) {
@@ -144,7 +144,7 @@ function startWatching(name, videoUrl) {
   video.addEventListener('ended', () => { tick(); playing = false; send('ended'); });
   video.addEventListener('waiting', () => { tick(); playing = false; });
   video.addEventListener('error', () => {
-    $('msg2').textContent = 'The video stopped loading. Please refresh the page; you may need to enter your code again.';
+    $('msg2').textContent = 'The video stopped loading. Please reload the page and sign in again.';
   });
   $('yt').appendChild(video);
   timer = setInterval(tick, 1000);
@@ -152,6 +152,10 @@ function startWatching(name, videoUrl) {
 
 function tick() {
   const now = performance.now();
+  if (playing) lastActive = Date.now();
+  if (token && !playing && Date.now() - lastActive > IDLE_MIN * 60000) {
+    return signOut('You were signed out after ' + IDLE_MIN + ' minutes without activity. Please sign in again.');
+  }
   if (playing) watched += Math.min((now - lastTick) / 1000, 2);
   lastTick = now;
   if (playing && now - lastSent > 30000) send('progress');
@@ -170,9 +174,29 @@ async function send(type) {
   try {
     const r = await call(payload(type));
     if (r.closed) selfDestruct();
-    else if (r.error === 'expired') { sessionStorage.removeItem('screeningToken'); token = null; }
+    else if (r.error === 'expired') signOut('Your session has expired. Please sign in again.');
   } catch (e) {}
 }
+
+function stopVideo() {
+  try { if (video) { video.pause(); video.removeAttribute('src'); video.load(); video.remove(); } } catch (e) {}
+  video = null; playing = false; clearInterval(timer);
+}
+
+async function signOut(why) {
+  if (!token) return;
+  const p = payload('closed');
+  token = null;
+  stopVideo();
+  call(p).catch(() => {});
+  $('yt').innerHTML = '';
+  $('msg').textContent = why;
+  show('gate');
+  $('email').focus();
+}
+
+['pointerdown', 'keydown', 'touchstart', 'wheel'].forEach(ev =>
+  addEventListener(ev, () => { lastActive = Date.now(); }, { passive: true }));
 
 /* Report the last stretch when the tab is closed or hidden. */
 addEventListener('pagehide', () => {
@@ -181,19 +205,13 @@ addEventListener('pagehide', () => {
   if (playing || watched > 0) navigator.sendBeacon(API, new Blob([JSON.stringify(payload('closed'))], { type:'text/plain' }));
 });
 
-/* ---- on load: is the screening still open? Did this tab already sign in? ---- */
+/* ---- on load: is the screening still open? ---- */
 (async () => {
   try {
     const r = await (await fetch(API)).json();
     if (!r.open) return selfDestruct();
     setWording(r.wording);
   } catch (e) {}
-  if (token) {
-    const r = await call({ action:'event', token, type:'resumed', watched:0, pos:0, visit, ua }).catch(() => ({}));
-    if (r.ok) return startWatching(sessionStorage.getItem('screeningName') || '', sessionStorage.getItem('screeningVideo') || '');
-    if (r.closed) return selfDestruct();
-    sessionStorage.removeItem('screeningToken'); token = null;
-  }
   show('gate');
   $('email').focus();
 })();
