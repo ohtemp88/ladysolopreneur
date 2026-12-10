@@ -18,6 +18,7 @@
   h1 em { color:var(--accent); }
   .sub { color:var(--soft); margin:0 0 32px; }
   form { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  #email { font:400 18px Manrope, sans-serif; letter-spacing:0; width:18em; max-width:100%; text-align:left; padding:16px 14px; }
   input { font:600 28px Manrope, sans-serif; letter-spacing:.4em; width:7.2em; padding:10px 14px; border:1px solid var(--line); border-radius:10px; background:#fff; text-align:center; }
   input:focus { outline:2px solid var(--accent); border-color:transparent; }
   button { font:600 16px Manrope, sans-serif; background:var(--accent); color:#fff; border:0; border-radius:10px; padding:16px 26px; cursor:pointer; }
@@ -39,8 +40,9 @@
   <!-- Step 1: code -->
   <section id="gate">
     <h1>A private screening, <em>just for you</em></h1>
-    <p class="sub">Enter the 4-digit code from your invitation email.</p>
+    <p class="sub">Enter your email address and the 4-digit code from your invitation.</p>
     <form id="form" autocomplete="off">
+      <input id="email" type="email" autocomplete="email" placeholder="Your email address" aria-label="Your email address" required>
       <input id="code" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" placeholder="····" aria-label="Your 4-digit code" required>
       <button id="go" type="submit">Watch</button>
     </form>
@@ -96,15 +98,16 @@ function setWording(w) { if (w) $('wording').textContent = w; }
 $('form').addEventListener('submit', async e => {
   e.preventDefault();
   const code = $('code').value.trim();
-  if (!/^\d{4}$/.test(code)) { $('msg').textContent = 'Please enter the 4 digits from your email.'; return; }
+  const email = $('email').value.trim();
+  if (!email || !/^\d{4}$/.test(code)) { $('msg').textContent = 'Please enter your email address and the 4 digits from your invitation.'; return; }
   $('go').disabled = true; $('msg').textContent = 'Checking…';
   try {
-    const r = await call({ action:'login', code, visit, ua });
+    const r = await call({ action:'login', email, code, visit, ua });
     if (r.closed) return selfDestruct();
     if (!r.ok) {
       $('msg').textContent = r.error === 'busy'
         ? 'Too many tries just now. Please wait 15 minutes and try again.'
-        : 'That code didn’t work. Please check your email and try again.';
+        : 'That email and code don’t match. Please use the address the invitation was sent to, and check the code.';
       return;
     }
     token = r.token;

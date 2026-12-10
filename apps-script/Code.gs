@@ -67,12 +67,15 @@ function login_(b) {
   if (fails >= MAX_FAILS) return { ok: false, error: 'busy' };
 
   const code = String(b.code || '').replace(/\D/g, '');
+  const email = String(b.email || '').trim().toLowerCase();
   const rows = ss_().getSheetByName('Viewers').getRange('A2:C').getValues();
-  const hit = rows.find(r => r[2] !== '' && String(r[2]).replace(/\D/g, '').padStart(4, '0') === code);
+  const hit = rows.find(r => r[2] !== '' &&
+    String(r[1]).trim().toLowerCase() === email &&
+    String(r[2]).replace(/\D/g, '').padStart(4, '0') === code);
 
-  if (!hit || code.length !== 4) {
+  if (!hit || code.length !== 4 || !email) {
     cache.put('fails', String(fails + 1), FAIL_WINDOW_SEC);
-    log_('', '', 'wrong code', 0, '', b.visit, b.ua);
+    log_('', email.slice(0, 80), 'wrong email or code', 0, '', b.visit, b.ua);
     return { ok: false, error: 'code' };
   }
 
