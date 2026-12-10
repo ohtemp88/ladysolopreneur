@@ -37,8 +37,10 @@
 <div class="banner" id="banner">This video will <b>self-destruct</b> after <span id="wording">the meeting where we discuss it</span>. Please watch it before then.</div>
 
 <main>
+  <section id="loading"><p class="sub">Loading…</p></section>
+
   <!-- Step 1: code -->
-  <section id="gate">
+  <section id="gate" class="hidden">
     <h1>A private screening, <em>just for you</em></h1>
     <p class="sub">Enter your email address and the 4-digit code from your invitation.</p>
     <form id="form" autocomplete="off">
@@ -81,7 +83,7 @@ async function call(body) {
 }
 
 function show(id) {
-  ['gate','watch','gone'].forEach(s => $(s).classList.toggle('hidden', s !== id));
+  ['loading','gate','watch','gone'].forEach(s => $(s).classList.toggle('hidden', s !== id));
   $('banner').classList.toggle('hidden', id === 'gone');
 }
 
@@ -179,7 +181,7 @@ addEventListener('pagehide', () => {
   if (playing || watched > 0) navigator.sendBeacon(API, new Blob([JSON.stringify(payload('closed'))], { type:'text/plain' }));
 });
 
-/* ---- on load: is the screening still open? ---- */
+/* ---- on load: is the screening still open? Did this tab already sign in? ---- */
 (async () => {
   try {
     const r = await (await fetch(API)).json();
@@ -188,10 +190,12 @@ addEventListener('pagehide', () => {
   } catch (e) {}
   if (token) {
     const r = await call({ action:'event', token, type:'resumed', watched:0, pos:0, visit, ua }).catch(() => ({}));
-    if (r.ok) startWatching(sessionStorage.getItem('screeningName') || '', sessionStorage.getItem('screeningVideo') || '');
-    else if (r.closed) selfDestruct();
-    else sessionStorage.removeItem('screeningToken');
+    if (r.ok) return startWatching(sessionStorage.getItem('screeningName') || '', sessionStorage.getItem('screeningVideo') || '');
+    if (r.closed) return selfDestruct();
+    sessionStorage.removeItem('screeningToken'); token = null;
   }
+  show('gate');
+  $('email').focus();
 })();
 </script>
 </body>
