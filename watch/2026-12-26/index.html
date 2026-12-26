@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Private screening</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;1,500&family=Manrope:wght@400;600&display=swap" rel="stylesheet">
+<style>
+  :root { --ink:#2b211c; --soft:#6d625b; --paper:#faf6f0; --line:#e6ddd1; --accent:#b4532a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.6 Manrope, system-ui, sans-serif; }
+  .banner { background:var(--ink); color:#fff; text-align:center; padding:14px 20px; font-size:15px; }
+  .banner b { color:#f3c9a8; font-weight:600; }
+  main { max-width:880px; margin:0 auto; padding:48px 20px 64px; }
+  h1 { font:500 44px/1.1 'Cormorant Garamond', Georgia, serif; margin:0 0 8px; }
+  h1 em { color:var(--accent); }
+  .sub { color:var(--soft); margin:0 0 32px; }
+  form { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  #email { font:400 18px Manrope, sans-serif; letter-spacing:0; width:18em; max-width:100%; text-align:left; padding:16px 14px; }
+  input { font:600 28px Manrope, sans-serif; letter-spacing:.4em; width:7.2em; padding:10px 14px; border:1px solid var(--line); border-radius:10px; background:#fff; text-align:center; }
+  input:focus { outline:2px solid var(--accent); border-color:transparent; }
+  button { font:600 16px Manrope, sans-serif; background:var(--accent); color:#fff; border:0; border-radius:10px; padding:16px 26px; cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  .msg { min-height:1.6em; margin-top:14px; color:var(--accent); }
+  .player { position:relative; aspect-ratio:16/9; background:#000; border-radius:12px; overflow:hidden; box-shadow:0 18px 40px rgba(43,33,28,.18); }
+  .player > div, .player video { position:absolute; inset:0; width:100%; height:100%; }
+  .speeds { display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:16px; font-size:14px; color:var(--soft); }
+  .speeds span { margin-right:4px; }
+  .speeds button { font:600 14px Manrope, sans-serif; padding:8px 14px; border-radius:999px; background:#fff; color:var(--ink); border:1px solid var(--line); }
+  .speeds button.on { background:var(--ink); color:#fff; border-color:var(--ink); }
+  .note { color:var(--soft); font-size:14px; margin-top:18px; }
+  .hidden { display:none; }
+  .gone { text-align:center; padding-top:40px; }
+  .gone h1 { font-size:52px; }
+</style>
+</head>
+<body>
+
+<div class="banner" id="banner">This video will <b>self-destruct</b> after <span id="wording">the meeting where we discuss it</span>. Please watch it before then.</div>
+
+<main>
+  <section id="loading"><p class="sub">Loading…</p></section>
+
+  <!-- Step 1: code -->
+  <section id="gate" class="hidden">
+    <h1>A private screening, <em>just for you</em></h1>
+    <p class="sub">Enter your email address and the 4-digit code from your invitation.</p>
+    <form id="form" autocomplete="off">
+      <input id="email" type="email" autocomplete="email" placeholder="Your email address" aria-label="Your email address" required>
+      <input id="code" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" placeholder="····" aria-label="Your 4-digit code" required>
+      <button id="go" type="submit">Watch</button>
+    </form>
+    <div class="msg" id="msg" role="status"></div>
+  </section>
+
+  <!-- Step 2: video -->
+  <section id="watch" class="hidden">
+    <h1>Welcome, <em id="who"></em></h1>
+    <p class="sub">Press play when you’re ready. Feel free to slow it down or speed it up.</p>
+    <div class="player"><div id="yt"></div></div>
+    <div class="speeds" id="speeds" role="group" aria-label="Playback speed">
+      <span>Speed</span>
+      <button type="button" data-rate="0.5">0.5×</button>
+      <button type="button" data-rate="0.75">0.75×</button>
+      <button type="button" data-rate="1" class="on">1×</button>
+      <button type="button" data-rate="1.25">1.25×</button>
+      <button type="button" data-rate="1.5">1.5×</button>
+    </div>
+    <div class="msg" id="msg2" role="status"></div>
+    <p class="note">Please do not share your code or the video.</p>
+  </section>
+
+  <!-- After the meeting -->
+  <section id="gone" class="hidden gone">
+    <h1>This video has <em>self-destructed</em></h1>
+    <p class="sub">The meeting has happened and the screening is closed. Thank you for watching.</p>
+  </section>
+</main>
+
+<script>
+/* Paste the Apps Script web app URL (ends in /exec) here. */
+const API = 'https://script.google.com/macros/s/AKfycbxjcJgD9JZU9pkNOw8E5XISKoI8e_WDgC_u0W2Anx861NieuY4DcexzbAZ_0e0lv3cMWQ/exec';
+
+const PAGE = '2026-12-26';     // this page's own video
+
+const $ = id => document.getElementById(id);
+const visit = Math.random().toString(36).slice(2, 10);
+const ua = navigator.userAgent;
+let token = null;            // kept in memory only: leaving or reloading the page signs you out
+const IDLE_MIN = 15;          // signed out after this many minutes with no playback and no clicks or keys
+let lastActive = Date.now();
+let timer, watched = 0, lastTick = 0, playing = false, lastSent = 0;
+
+async function call(body) {
+  const r = await fetch(API, { method:'POST', headers:{ 'Content-Type':'text/plain;charset=utf-8' }, body: JSON.stringify(body) });
+  return r.json();
+}
+
+function show(id) {
+  ['loading','gate','watch','gone'].forEach(s => $(s).classList.toggle('hidden', s !== id));
+  $('banner').classList.toggle('hidden', id === 'gone');
+}
+
+function selfDestruct() {
+  stopVideo();
+  clearInterval(timer);
+  show('gone');
+}
+
+function setWording(w) { if (w) $('wording').textContent = w; }
+
+/* ---- sign in ---- */
+$('form').addEventListener('submit', async e => {
+  e.preventDefault();
+  const code = $('code').value.trim();
+  const email = $('email').value.trim();
+  if (!email || !/^\d{4}$/.test(code)) { $('msg').textContent = 'Please enter your email address and the 4 digits from your invitation.'; return; }
+  $('go').disabled = true; $('msg').textContent = 'Checking…';
+  try {
+    const r = await call({ action:'login', page:PAGE, email, code, visit, ua });
+    if (r.closed) return selfDestruct();
+    if (!r.ok) {
+      $('msg').textContent = r.error === 'busy'
+        ? 'Too many tries just now. Please wait 15 minutes and try again.'
+        : 'That email and code don’t match. Please use the address the invitation was sent to, and check the code.';
+      return;
+    }
+    token = r.token;
+    lastActive = Date.now();
+    $('code').value = '';
+    setWording(r.wording);
+    startWatching(r.name, r.videoUrl);
+  } catch (err) {
+    $('msg').textContent = 'Something went wrong. Please check your connection and try again.';
+  } finally {
+    $('go').disabled = false;
+  }
+});
+
+/* ---- player ---- */
+let video;
+function startWatching(name, videoUrl) {
+  $('who').textContent = name;
+  show('watch');
+  if (!videoUrl) { $('yt').innerHTML = '<p style="color:#fff;padding:24px">The video isn’t available right now. Please try again a little later.</p>'; return; }
+  video = document.createElement('video');
+  video.src = videoUrl;
+  video.controls = true;
+  video.preload = 'metadata';
+  video.playsInline = true;
+  video.setAttribute('controlsList', 'nodownload noremoteplayback');
+  video.disablePictureInPicture = true;
+  video.oncontextmenu = () => false;
+  video.addEventListener('playing', () => { tick(); playing = true; lastTick = performance.now(); send('play'); });
+  video.addEventListener('pause', () => { if (video.ended) return; tick(); playing = false; send('pause'); });
+  video.addEventListener('ended', () => { tick(); playing = false; send('ended'); });
+  video.addEventListener('waiting', () => { tick(); playing = false; });
+  video.addEventListener('error', () => {
+    $('msg2').textContent = 'The video stopped loading. Please reload the page and sign in again.';
+  });
+  video.addEventListener('ratechange', markRate);
+  $('yt').appendChild(video);
+  markRate();
+  timer = setInterval(tick, 1000);
+}
+
+function markRate() {
+  const r = video ? video.playbackRate : 1;
+  document.querySelectorAll('#speeds button').forEach(b => b.classList.toggle('on', Number(b.dataset.rate) === r));
+}
+document.querySelectorAll('#speeds button').forEach(b => b.addEventListener('click', () => {
+  if (video) video.playbackRate = Number(b.dataset.rate);
+  markRate();
+}));
+
+function tick() {
+  const now = performance.now();
+  if (playing) lastActive = Date.now();
+  if (token && !playing && Date.now() - lastActive > IDLE_MIN * 60000) {
+    return signOut('You were signed out after ' + IDLE_MIN + ' minutes without activity. Please sign in again.');
+  }
+  if (playing) watched += Math.min((now - lastTick) / 1000, 2);
+  lastTick = now;
+  if (playing && now - lastSent > 30000) send('progress');
+}
+
+function pos() { return video ? video.currentTime : 0; }
+
+function payload(type) {
+  const p = { action:'event', token, type, watched: Math.round(watched), pos: pos(), visit, ua };
+  watched = 0; lastSent = performance.now();
+  return p;
+}
+
+async function send(type) {
+  if (!token) return;
+  try {
+    const r = await call(payload(type));
+    if (r.closed) selfDestruct();
+    else if (r.error === 'expired') signOut('Your session has expired. Please sign in again.');
+  } catch (e) {}
+}
+
+function stopVideo() {
+  try { if (video) { video.pause(); video.removeAttribute('src'); video.load(); video.remove(); } } catch (e) {}
+  video = null; playing = false; clearInterval(timer);
+}
+
+async function signOut(why) {
+  if (!token) return;
+  const p = payload('closed');
+  token = null;
+  stopVideo();
+  call(p).catch(() => {});
+  $('yt').innerHTML = '';
+  $('msg').textContent = why;
+  show('gate');
+  $('email').focus();
+}
+
+['pointerdown', 'keydown', 'touchstart', 'wheel'].forEach(ev =>
+  addEventListener(ev, () => { lastActive = Date.now(); }, { passive: true }));
+
+/* Report the last stretch when the tab is closed or hidden. */
+addEventListener('pagehide', () => {
+  if (!token) return;
+  tick();
+  if (playing || watched > 0) navigator.sendBeacon(API, new Blob([JSON.stringify(payload('closed'))], { type:'text/plain' }));
+});
+
+/* ---- on load: is the screening still open? ---- */
+(async () => {
+  try {
+    const r = await (await fetch(API + '?page=' + PAGE)).json();
+    if (!r.open) return selfDestruct();
+    setWording(r.wording);
+  } catch (e) {}
+  show('gate');
+  $('email').focus();
+})();
+</script>
+</body>
+</html>
