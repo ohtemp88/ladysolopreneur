@@ -16,9 +16,12 @@ const TOKEN_HOURS = 6;            // a login stays valid this long, then the cod
 const MAX_FAILS = 25;             // wrong codes allowed (from anyone) per 15 minutes
 const FAIL_WINDOW_SEC = 15 * 60;  // before logins pause for 15 minutes
 
-// Pages made for one video each are listed in the "Pages" tab; each has its own
-// tab with a summary and a log. Requests without a page use Settings and Log.
-const PAGE_ID = /^\d{4}-\d{2}-\d{2}(-\d+)?$/;
+// Each video has its own page, listed in the "Pages" tab, and its own tab with a
+// summary and a log. The "Access" tab says who may watch which page, and between
+// which dates, both included. The first day starts in the sheet's time zone and the
+// last day ends in LAST_ZONE, so nobody loses part of a day. Codes are in "Viewers".
+const LAST_ZONE = 'America/Los_Angeles';
+const PAGE_ID = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 function doGet(e) {
   return json_(status_(String((e && e.parameter && e.parameter.page) || '')));
@@ -98,12 +101,49 @@ function login_(b) {
     return { ok: false, error: 'code' };
   }
 
+  let pass = null;
+  if (s.page) {
+    pass = pass_(email, s.page);
+    if (pass.state !== 'ok') {
+      log_(s.tab, String(hit[0]), String(hit[1]), 'refused: ' + pass.state, 0, '', b.visit, b.ua);
+      return { ok: false, error: pass.state, from: pass.from, until: pass.until };
+    }
+  }
+
   const viewer = { name: String(hit[0]), email: String(hit[1]), page: s.page };
   const token = Utilities.getUuid();
   cache.put('t_' + token, JSON.stringify(viewer), TOKEN_HOURS * 3600);
   log_(s.tab, viewer.name, viewer.email, 'login', 0, '', b.visit, b.ua);
 
-  return { ok: true, token: token, name: viewer.name.split(' ')[0], videoUrl: videoUrl_(s, viewer), wording: s.wording };
+  return { ok: true, token: token, name: viewer.name.split(' ')[0], videoUrl: videoUrl_(s, viewer, pass),
+    from: pass && pass.from, until: pass && pass.until, wording: s.wording };
+}
+
+/* ---------- who may watch what, and when ---------- */
+
+function day_(v) {
+  const ss = ss_();
+  if (Object.prototype.toString.call(v) === '[object Date]') return Utilities.formatDate(v, ss.getSpreadsheetTimeZone(), 'yyyy-MM-dd');
+  const t = String(v || '').trim();
+  return /^\d{4}-\d{2}-\d{2}$/.test(t) ? t : '';
+}
+
+function accessRows_() {
+  const sh = ss_().getSheetByName('Access');
+  if (!sh || sh.getLastRow() < 2) return [];
+  const r = sh.getRange(2, 1, sh.getLastRow() - 1, 5), shown = r.getDisplayValues();
+  return r.getValues().map((v, i) => ({ row: i + 2, page: shown[i][0].trim(), name: shown[i][1].trim(),
+    email: shown[i][2].trim(), from: day_(v[3]), until: day_(v[4]) }));
+}
+
+// ok, early, ended, or none. A missing or unreadable date never lets anyone in.
+function pass_(email, page) {
+  const mine = accessRows_().filter(a => a.page === page && a.email.toLowerCase() === String(email).toLowerCase());
+  if (!mine.length) return { state: 'none' };
+  const now = new Date(), today = day_(now), latest = Utilities.formatDate(now, LAST_ZONE, 'yyyy-MM-dd');
+  const score = a => !a.from || !a.until ? 'none' : today < a.from ? 'early' : latest > a.until ? 'ended' : 'ok';
+  const best = ['ok', 'early', 'ended', 'none'].map(st => mine.find(a => score(a) === st)).find(Boolean);
+  return { state: score(best), from: best.from, until: best.until };
 }
 
 /* ---------- playback events ---------- */
@@ -120,16 +160,25 @@ function event_(b) {
   const pos = Math.round(Number(b.pos) || 0);
   log_(s.tab, viewer.name, viewer.email, type, Math.round(watched), pos, b.visit, b.ua);
   if (!isOpen_(s)) return { ok: false, closed: true, wording: s.wording };
+  if (s.page) {
+    const pass = pass_(viewer.email, s.page);
+    if (pass.state !== 'ok') return { ok: false, error: pass.state, from: pass.from, until: pass.until };
+  }
   return { ok: true };
 }
 
 /* ---------- video links ---------- */
 
 // A signed link to the Mac mini's video server, valid for TOKEN_HOURS.
-function videoUrl_(s, viewer) {
+function videoUrl_(s, viewer, pass) {
   if (!s.server) return '';
+  let ends = Math.floor(Date.now() / 1000) + TOKEN_HOURS * 3600;
+  if (pass) {   // the link itself also stops at the end of the last day
+    const last = Utilities.parseDate(pass.until + ' 23:59:59', LAST_ZONE, 'yyyy-MM-dd HH:mm:ss');
+    ends = Math.min(ends, Math.floor(last.getTime() / 1000));
+  }
   const payload = Utilities.base64EncodeWebSafe(JSON.stringify({
-    e: viewer.email, p: s.page, x: Math.floor(Date.now() / 1000) + TOKEN_HOURS * 3600
+    e: viewer.email, p: s.page, x: ends
   })).replace(/=+$/, '');
   return s.server + '/video?t=' + payload + '.' + hmac_(payload);
 }
@@ -156,7 +205,9 @@ function admin_(b) {
   if (Math.abs(Date.now() / 1000 - r.ts) > 600) return { ok: false, error: 'request too old' };
   if (r.do === 'add') addPage_(r);
   if (r.do === 'close') closePage_(r.page);
-  return { ok: true, pages: pages_(), mainOpen: isOpen_(screen_('')) };
+  if (r.do === 'allow') allow_(r);
+  return { ok: true, gate: 1, pages: pages_(), access: accessRows_(), today: day_(new Date()),
+    mainOpen: isOpen_(screen_('')) };
 }
 
 function pagesSheet_() {
@@ -174,7 +225,7 @@ function pagesSheet_() {
 function pages_() {
   const sh = ss_().getSheetByName('Pages');
   if (!sh || sh.getLastRow() < 2) return [];
-  return sh.getRange(2, 1, sh.getLastRow() - 1, 5).getValues().map((r, i) => ({
+  return sh.getRange(2, 1, sh.getLastRow() - 1, 5).getDisplayValues().map((r, i) => ({
     row: i + 2, page: String(r[0]), title: String(r[1]),
     open: String(r[2]).toUpperCase() === 'TRUE', tab: String(r[4])
   }));
@@ -197,35 +248,79 @@ function addPage_(r) {
     const old = pageRow_(r.page);
     if (old) { pagesSheet_().getRange(old.row, 3).setValue(true); return; }
     const ss = ss_();
-    const tab = (r.page + ' ' + String(r.title).replace(/[\[\]*?:\/\\']/g, ' ').replace(/\s+/g, ' ')).slice(0, 90).trim();
-    const people = ss.getSheetByName('Viewers').getRange('A2:B').getDisplayValues().filter(v => v[1]);
-    const sh = ss.getSheetByName(tab) || ss.insertSheet(tab, ss.getNumSheets());
-    const head = people.length + 4, a = head + 1;      // the log starts below the summary
-    const col = c => '$' + c + '$' + a + ':$' + c;
+    const tab = String(r.tab || r.title || r.page).replace(/[\[\]*?:\/\\']/g, ' ').replace(/\s+/g, ' ').slice(0, 90).trim();
+    if (ss.getSheetByName(tab)) throw new Error('tab exists: ' + tab);
+    const sh = ss.insertSheet(tab, ss.getNumSheets());
     sh.getRange(1, 1, 1, 10).setValues([['Name', 'Email', 'Logins', 'First login', 'Last activity', 'Seconds watched',
       'Minutes watched', '% of video watched', 'Furthest point (min)', 'Watched to the end']]).setFontWeight('bold');
-    people.forEach((v, i) => {
-      const n = i + 2, me = col('C') + ',$B' + n;
-      sh.getRange(n, 1, 1, 10).setValues([[v[0], v[1],
-        '=COUNTIFS(' + me + ',' + col('D') + ',"login")',
-        '=IF(C' + n + '=0,"",MINIFS(' + col('A') + ',' + me + ',' + col('D') + ',"login"))',
-        '=IF(C' + n + '=0,"",MAXIFS(' + col('A') + ',' + me + '))',
-        '=SUMIFS(' + col('E') + ',' + me + ')',
-        '=ROUND(F' + n + '/60,1)',
-        '=F' + n + '/' + Math.max(1, Math.round(r.seconds)),
-        '=ROUND(MAXIFS(' + col('F') + ',' + me + ')/60,1)',
-        '=IF(COUNTIFS(' + me + ',' + col('D') + ',"ended")>0,"Yes","No")']]);
-    });
-    if (people.length) {
-      sh.getRange(2, 4, people.length, 2).setNumberFormat('yyyy-mm-dd hh:mm');
-      sh.getRange(2, 8, people.length, 1).setNumberFormat('0.0%');
-    }
-    sh.getRange(head, 1, 1, 8).setValues([['Time', 'Name', 'Email', 'Event', 'Seconds watched',
+    sh.getRange(4, 1, 1, 8).setValues([['Time', 'Name', 'Email', 'Event', 'Seconds watched',
       'Video position (s)', 'Visit ID', 'Browser']]).setFontWeight('bold');
-    pagesSheet_().appendRow([r.page, String(r.title), true, Math.round(r.seconds / 6) / 10, tab]);
+    const p = pagesSheet_(), n = p.getLastRow() + 1;
+    p.getRange(n, 1, 1, 2).setNumberFormat('@').setValues([[r.page, String(r.title)]]);
+    p.getRange(n, 3, 1, 2).setValues([[true, Math.round(r.seconds / 6) / 10]]);
+    p.getRange(n, 5).setNumberFormat('@').setValue(tab);
   } finally {
     lock.releaseLock();
   }
+}
+
+// Give people access to a page between two dates, or change their dates.
+function allow_(r) {
+  const page = pageRow_(r.page);
+  if (!page) throw new Error('no such page');
+  if (!day_(r.from) || !day_(r.until) || r.from > r.until) throw new Error('bad dates');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const ss = ss_(), viewers = ss.getSheetByName('Viewers');
+    let sh = ss.getSheetByName('Access');
+    if (!sh) {
+      sh = ss.insertSheet('Access', 0);
+      sh.getRange('A1:E1').setValues([['Page', 'Name', 'Email', 'From', 'Until']]).setFontWeight('bold');
+      sh.setFrozenRows(1);
+    }
+    r.people.forEach(q => {
+      const email = String(q.email).trim().toLowerCase();
+      if (!/^[^\s@=]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('bad email');
+      const known = viewers.getRange('A2:C' + Math.max(2, viewers.getLastRow())).getDisplayValues();
+      const v = known.find(x => x[1].trim().toLowerCase() === email);
+      const name = v ? v[0] : String(q.name || email.split('@')[0]);
+      if (!v) {
+        let code;
+        do { code = String(1000 + parseInt(Utilities.getUuid().slice(0, 6), 16) % 9000); } while (known.some(x => x[2] === code));
+        viewers.getRange(viewers.getLastRow() + 1, 1, 1, 3).setNumberFormat('@').setValues([[name, email, code]]);
+      }
+      const old = accessRows_().find(a => a.page === r.page && a.email.toLowerCase() === email);
+      const n = old ? old.row : sh.getLastRow() + 1;
+      sh.getRange(n, 1, 1, 5).setNumberFormat('@').setValues([[r.page, name, email, r.from, r.until]]);
+      summaryRow_(ss.getSheetByName(page.tab), name, email, r.seconds);
+    });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// One line per person at the top of the video's tab, above the log.
+function summaryRow_(sh, name, email, seconds) {
+  const top = sh.getRange(1, 1, sh.getLastRow(), 2).getDisplayValues();
+  const head = top.findIndex(r => r[0] === 'Time') + 1;
+  const people = top.slice(1, head - 1).filter(r => r[1]);
+  if (!head || people.some(r => r[1].toLowerCase() === email)) return;
+  const n = people.length + 2, a = head + 2;           // everything below moves down one row
+  sh.insertRowBefore(n);
+  const col = c => '$' + c + '$' + a + ':$' + c;
+  const me = col('C') + ',$B' + n;
+  sh.getRange(n, 1, 1, 10).setFontWeight('normal').setValues([[name, email,
+    '=COUNTIFS(' + me + ',' + col('D') + ',"login")',
+    '=IF(C' + n + '=0,"",MINIFS(' + col('A') + ',' + me + ',' + col('D') + ',"login"))',
+    '=IF(C' + n + '=0,"",MAXIFS(' + col('A') + ',' + me + '))',
+    '=SUMIFS(' + col('E') + ',' + me + ')',
+    '=ROUND(F' + n + '/60,1)',
+    '=F' + n + '/' + Math.max(1, Math.round(seconds)),
+    '=ROUND(MAXIFS(' + col('F') + ',' + me + ')/60,1)',
+    '=IF(COUNTIFS(' + me + ',' + col('D') + ',"ended")>0,"Yes","No")']]);
+  sh.getRange(n, 4, 1, 2).setNumberFormat('yyyy-mm-dd hh:mm');
+  sh.getRange(n, 8).setNumberFormat('0.0%');
 }
 
 /* ---------- helpers ---------- */

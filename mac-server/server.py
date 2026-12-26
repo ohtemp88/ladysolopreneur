@@ -21,7 +21,7 @@ def video_for(page):
     """The file behind a page. Deleting it stops that page at once."""
     if not page:
         return VIDEO
-    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}(-\d+)?', str(page)):
+    if not re.fullmatch(r'[a-z0-9]+(-[a-z0-9]+)*', str(page)):
         return ''
     return os.path.join(PAGES, page + '.mp4')
 
