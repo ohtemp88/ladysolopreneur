@@ -16,8 +16,12 @@ const TOKEN_HOURS = 6;            // a login stays valid this long, then the cod
 const MAX_FAILS = 25;             // wrong codes allowed (from anyone) per 15 minutes
 const FAIL_WINDOW_SEC = 15 * 60;  // before logins pause for 15 minutes
 
-function doGet() {
-  return json_(status_());
+// Pages made for one video each are listed in the "Pages" tab; each has its own
+// tab with a summary and a log. Requests without a page use Settings and Log.
+const PAGE_ID = /^\d{4}-\d{2}-\d{2}(-\d+)?$/;
+
+function doGet(e) {
+  return json_(status_(String((e && e.parameter && e.parameter.page) || '')));
 }
 
 function doPost(e) {
@@ -27,7 +31,8 @@ function doPost(e) {
     if (body.action === 'login') return json_(login_(body));
     if (body.action === 'event') return json_(event_(body));
     if (body.action === 'setServer') return json_(setServer_(body));
-    return json_(status_());
+    if (body.action === 'admin') return json_(admin_(body));
+    return json_(status_(String(body.page || '')));
   } catch (err) {
     return json_({ ok: false, error: 'server' });
   }
@@ -51,15 +56,29 @@ function isOpen_(s) {
   return s.switchOn && (!s.closeAt || new Date() < s.closeAt);
 }
 
-function status_() {
+// Settings for one page. An unknown page is closed.
+function screen_(id) {
   const s = settings_();
+  s.page = id;
+  s.tab = 'Log';
+  if (id) {
+    const row = pageRow_(id);
+    s.switchOn = !!row && row.open;
+    s.closeAt = null;
+    s.tab = row ? row.tab : 'Log';
+  }
+  return s;
+}
+
+function status_(id) {
+  const s = screen_(id);
   return { ok: true, open: isOpen_(s), wording: s.wording };
 }
 
 /* ---------- login ---------- */
 
 function login_(b) {
-  const s = settings_();
+  const s = screen_(String(b.page || ''));
   if (!isOpen_(s)) return { ok: false, closed: true, wording: s.wording };
 
   const cache = CacheService.getScriptCache();
@@ -75,14 +94,14 @@ function login_(b) {
 
   if (!hit || code.length !== 4 || !email) {
     cache.put('fails', String(fails + 1), FAIL_WINDOW_SEC);
-    log_('', email.slice(0, 80), 'wrong email or code', 0, '', b.visit, b.ua);
+    log_(s.tab, '', email.slice(0, 80), 'wrong email or code', 0, '', b.visit, b.ua);
     return { ok: false, error: 'code' };
   }
 
-  const viewer = { name: String(hit[0]), email: String(hit[1]) };
+  const viewer = { name: String(hit[0]), email: String(hit[1]), page: s.page };
   const token = Utilities.getUuid();
   cache.put('t_' + token, JSON.stringify(viewer), TOKEN_HOURS * 3600);
-  log_(viewer.name, viewer.email, 'login', 0, '', b.visit, b.ua);
+  log_(s.tab, viewer.name, viewer.email, 'login', 0, '', b.visit, b.ua);
 
   return { ok: true, token: token, name: viewer.name.split(' ')[0], videoUrl: videoUrl_(s, viewer), wording: s.wording };
 }
@@ -92,14 +111,14 @@ function login_(b) {
 const EVENTS = ['play', 'pause', 'progress', 'ended', 'closed', 'resumed'];
 
 function event_(b) {
-  const s = settings_();
   const raw = CacheService.getScriptCache().get('t_' + String(b.token || ''));
   if (!raw) return { ok: false, error: 'expired' };
   const viewer = JSON.parse(raw);
+  const s = screen_(viewer.page || '');
   const type = EVENTS.indexOf(b.type) >= 0 ? b.type : 'progress';
   const watched = Math.max(0, Math.min(Number(b.watched) || 0, 120)); // one report never claims more than 2 min
   const pos = Math.round(Number(b.pos) || 0);
-  log_(viewer.name, viewer.email, type, Math.round(watched), pos, b.visit, b.ua);
+  log_(s.tab, viewer.name, viewer.email, type, Math.round(watched), pos, b.visit, b.ua);
   if (!isOpen_(s)) return { ok: false, closed: true, wording: s.wording };
   return { ok: true };
 }
@@ -110,7 +129,7 @@ function event_(b) {
 function videoUrl_(s, viewer) {
   if (!s.server) return '';
   const payload = Utilities.base64EncodeWebSafe(JSON.stringify({
-    e: viewer.email, x: Math.floor(Date.now() / 1000) + TOKEN_HOURS * 3600
+    e: viewer.email, p: s.page, x: Math.floor(Date.now() / 1000) + TOKEN_HOURS * 3600
   })).replace(/=+$/, '');
   return s.server + '/video?t=' + payload + '.' + hmac_(payload);
 }
@@ -128,13 +147,94 @@ function hmac_(text) {
     .map(b => ('0' + (b & 0xff).toString(16)).slice(-2)).join('');
 }
 
+/* ---------- pages (signed requests from the Mac mini only) ---------- */
+
+function admin_(b) {
+  const text = String(b.body || '');
+  if (hmac_(text) !== String(b.sig || '')) return { ok: false, error: 'bad signature' };
+  const r = JSON.parse(text);
+  if (Math.abs(Date.now() / 1000 - r.ts) > 600) return { ok: false, error: 'request too old' };
+  if (r.do === 'add') addPage_(r);
+  if (r.do === 'close') closePage_(r.page);
+  return { ok: true, pages: pages_(), mainOpen: isOpen_(screen_('')) };
+}
+
+function pagesSheet_() {
+  const ss = ss_();
+  let sh = ss.getSheetByName('Pages');
+  if (!sh) {
+    sh = ss.insertSheet('Pages', ss.getNumSheets());
+    sh.getRange('A:B').setNumberFormat('@');
+    sh.getRange('A1:E1').setValues([['Page', 'Video', 'Open', 'Length (minutes)', 'Tab']]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+function pages_() {
+  const sh = ss_().getSheetByName('Pages');
+  if (!sh || sh.getLastRow() < 2) return [];
+  return sh.getRange(2, 1, sh.getLastRow() - 1, 5).getValues().map((r, i) => ({
+    row: i + 2, page: String(r[0]), title: String(r[1]),
+    open: String(r[2]).toUpperCase() === 'TRUE', tab: String(r[4])
+  }));
+}
+
+function pageRow_(id) { return pages_().find(p => p.page === id); }
+
+function closePage_(id) {
+  if (!id) { ss_().getSheetByName('Settings').getRange('B2').setValue(false); return; }
+  const row = pageRow_(id);
+  if (!row) throw new Error('no such page');
+  pagesSheet_().getRange(row.row, 3).setValue(false);
+}
+
+function addPage_(r) {
+  if (!PAGE_ID.test(r.page)) throw new Error('bad page');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const old = pageRow_(r.page);
+    if (old) { pagesSheet_().getRange(old.row, 3).setValue(true); return; }
+    const ss = ss_();
+    const tab = (r.page + ' ' + String(r.title).replace(/[\[\]*?:\/\\']/g, ' ').replace(/\s+/g, ' ')).slice(0, 90).trim();
+    const people = ss.getSheetByName('Viewers').getRange('A2:B').getDisplayValues().filter(v => v[1]);
+    const sh = ss.getSheetByName(tab) || ss.insertSheet(tab, ss.getNumSheets());
+    const head = people.length + 4, a = head + 1;      // the log starts below the summary
+    const col = c => '$' + c + '$' + a + ':$' + c;
+    sh.getRange(1, 1, 1, 10).setValues([['Name', 'Email', 'Logins', 'First login', 'Last activity', 'Seconds watched',
+      'Minutes watched', '% of video watched', 'Furthest point (min)', 'Watched to the end']]).setFontWeight('bold');
+    people.forEach((v, i) => {
+      const n = i + 2, me = col('C') + ',$B' + n;
+      sh.getRange(n, 1, 1, 10).setValues([[v[0], v[1],
+        '=COUNTIFS(' + me + ',' + col('D') + ',"login")',
+        '=IF(C' + n + '=0,"",MINIFS(' + col('A') + ',' + me + ',' + col('D') + ',"login"))',
+        '=IF(C' + n + '=0,"",MAXIFS(' + col('A') + ',' + me + '))',
+        '=SUMIFS(' + col('E') + ',' + me + ')',
+        '=ROUND(F' + n + '/60,1)',
+        '=F' + n + '/' + Math.max(1, Math.round(r.seconds)),
+        '=ROUND(MAXIFS(' + col('F') + ',' + me + ')/60,1)',
+        '=IF(COUNTIFS(' + me + ',' + col('D') + ',"ended")>0,"Yes","No")']]);
+    });
+    if (people.length) {
+      sh.getRange(2, 4, people.length, 2).setNumberFormat('yyyy-mm-dd hh:mm');
+      sh.getRange(2, 8, people.length, 1).setNumberFormat('0.0%');
+    }
+    sh.getRange(head, 1, 1, 8).setValues([['Time', 'Name', 'Email', 'Event', 'Seconds watched',
+      'Video position (s)', 'Visit ID', 'Browser']]).setFontWeight('bold');
+    pagesSheet_().appendRow([r.page, String(r.title), true, Math.round(r.seconds / 6) / 10, tab]);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 /* ---------- helpers ---------- */
 
-function log_(name, email, event, watched, pos, visit, ua) {
+function log_(tab, name, email, event, watched, pos, visit, ua) {
   const lock = LockService.getScriptLock();
   lock.waitLock(10000);
   try {
-    ss_().getSheetByName('Log').appendRow([
+    ss_().getSheetByName(tab).appendRow([
       new Date(), name, email, event, watched, pos,
       String(visit || '').slice(0, 12), String(ua || '').slice(0, 200)
     ]);

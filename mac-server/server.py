@@ -1,18 +1,9 @@
 #!/usr/bin/env python3
 """Private screening video server (runs on the Mac mini).
-
-Serves ONE video file, only to links signed by the Google Apps Script
+Serves one video per page (pages/<page>.mp4), only to links signed by the Google Apps Script
 (HMAC-SHA256 with the shared secret), and opens a free Cloudflare quick
 tunnel so the page can reach it over https. Each time it starts it tells
-the Apps Script its new tunnel address, so nothing needs editing by hand.
-
-Config: config.json next to this file:
-  { "video": "/Users/<you>/ScreeningServer/video.mp4",
-    "secret": "<same value as VIDEO_SECRET in Code.gs>",
-    "script_url": "https://script.google.com/macros/s/.../exec",
-    "port": 8787 }
-Needs: python3 (standard library only) and cloudflared on the PATH.
-"""
+the Apps Script its new tunnel address."""
 import base64, hashlib, hmac, json, os, re, subprocess, sys, threading, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -23,6 +14,16 @@ VIDEO = CFG['video']
 SECRET = CFG['secret'].encode()
 PORT = int(CFG.get('port', 8787))
 CHUNK = 1024 * 1024
+PAGES = os.path.join(HERE, 'pages')
+
+
+def video_for(page):
+    """The file behind a page. Deleting it stops that page at once."""
+    if not page:
+        return VIDEO
+    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}(-\d+)?', str(page)):
+        return ''
+    return os.path.join(PAGES, page + '.mp4')
 
 
 def log(*a):
@@ -75,7 +76,10 @@ class Handler(BaseHTTPRequestHandler):
         if not who:
             return self._deny(403)
 
-        size = os.path.getsize(VIDEO)
+        path = video_for(who.get('p'))
+        if not os.path.isfile(path):
+            return self._deny(404)
+        size = os.path.getsize(path)
         start, end = 0, size - 1
         m = re.match(r'bytes=(\d*)-(\d*)', self.headers.get('Range', ''))
         if m:
@@ -94,7 +98,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
         else:
             self.send_response(200)
-            log('stream start', who.get('e'))
+            log('stream start', who.get('p') or 'main page', who.get('e'))
         self.send_header('Content-Type', 'video/mp4')
         self.send_header('Accept-Ranges', 'bytes')
         self.send_header('Content-Length', str(end - start + 1))
@@ -104,10 +108,10 @@ class Handler(BaseHTTPRequestHandler):
         if head:
             return
         try:
-            with open(VIDEO, 'rb') as f:
+            with open(path, 'rb') as f:
                 f.seek(start)
                 left = end - start + 1
-                while left > 0:
+                while left > 0 and os.path.exists(path):
                     buf = f.read(min(CHUNK, left))
                     if not buf:
                         break
@@ -136,7 +140,6 @@ CURRENT = {'url': None}
 
 
 def keep_registered():
-    # Re-send the address every 30 minutes, in case the script was redeployed or the sheet edited.
     while True:
         time.sleep(1800)
         if CURRENT['url']:
@@ -158,8 +161,6 @@ def tunnel():
 
 
 if __name__ == '__main__':
-    if not os.path.isfile(VIDEO):
-        sys.exit(f'video not found: {VIDEO}')
     threading.Thread(target=tunnel, daemon=True).start()
-    log(f'serving {VIDEO} on 127.0.0.1:{PORT}')
+    log(f'serving videos on 127.0.0.1:{PORT}')
     ThreadingHTTPServer(('127.0.0.1', PORT), Handler).serve_forever()
